@@ -6,26 +6,45 @@
 //   {"cmd":"release","id":"..."}           -> return one output to firmware
 //   {"cmd":"release_all"} / {"cmd":"quit"}
 //
+// Every top-level device (CPU, motherboard, each GPU, each drive...) is sampled
+// on its own thread, and "read" returns the latest samples immediately. A slow
+// device (a drive answering SMART queries, a busy SMBus) therefore only delays
+// its own readings: it can never hold up the CPU temperature or the reply.
+// Each reading carries the time it was actually taken, so a device that
+// stops answering is reported as stale rather than masked.
+//
 // Safety: every output this process has touched is returned to firmware
 // control when stdin closes (Stellar exited or crashed), on "quit", on process
 // exit, and when no request arrives for WatchdogSeconds (Stellar hung).
+using System.Diagnostics;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LibreHardwareMonitor.Hardware;
 
 const int WatchdogSeconds = 10;
+const int SampleMs = 1000;
 var computer = new Computer
 {
     IsCpuEnabled = true, IsGpuEnabled = true, IsMotherboardEnabled = true,
     IsControllerEnabled = true, IsMemoryEnabled = false, IsStorageEnabled = true,
 };
 var gate = new object();
-var controls = new Dictionary<string, IControl>();
+var samplers = new List<Sampler>();
 var touched = new HashSet<string>();
 var lastRequest = DateTime.UtcNow;
+var started = Stopwatch.StartNew();
 var admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 var stdout = Console.Out;
+
+// The output with this id and the device lock that guards it, from the latest samples.
+(IControl, Sampler)? Control(string id)
+{
+    lock (samplers)
+        foreach (var s in samplers)
+            if (s.Latest?.Controls.TryGetValue(id, out var c) == true) return (c, s);
+    return null;
+}
 
 void ReleaseAll()
 {
@@ -33,7 +52,7 @@ void ReleaseAll()
     {
         foreach (var id in touched.ToArray())
         {
-            try { if (controls.TryGetValue(id, out var c)) c.SetDefault(); }
+            try { if (Control(id) is ({ } c, { } s)) lock (s.Lock) c.SetDefault(); }
             catch (Exception e) { Console.Error.WriteLine($"release {id}: {e.Message}"); }
         }
         touched.Clear();
@@ -42,6 +61,15 @@ void ReleaseAll()
 
 AppDomain.CurrentDomain.ProcessExit += (_, _) => { ReleaseAll(); try { computer.Close(); } catch { } };
 computer.Open();
+
+void EnsureSamplers()
+{
+    lock (samplers)
+        foreach (var hw in computer.Hardware)
+            if (!samplers.Any(s => s.Hardware == hw))
+                samplers.Add(new Sampler(hw, SampleMs));
+}
+EnsureSamplers();
 
 var watchdog = new Thread(() =>
 {
@@ -57,46 +85,40 @@ watchdog.Start();
 
 JsonObject Read()
 {
+    EnsureSamplers();
+    Sampler[] all;
+    lock (samplers) all = samplers.ToArray();
+    // Right after start-up give every device a moment to deliver its first sample.
+    while (started.ElapsedMilliseconds < 5000 && all.Any(s => s.Latest is null)) Thread.Sleep(50);
+
     var sensors = new JsonArray();
     var outs = new JsonObject();
     var errors = new JsonArray();
-    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    controls.Clear();
-    void Visit(IHardware hw)
+    var timings = new JsonObject();
+    foreach (var s in all)
     {
-        try
-        {
-            hw.Update();
-            foreach (var s in hw.Sensors)
+        timings[s.Hardware.Name] = Interlocked.Read(ref s.LastUpdateMs);
+        if (s.Latest is not { } r) continue;
+        if (r.Error is { } err) errors.Add(err);
+        foreach (var x in r.Sensors)
+            sensors.Add(new JsonObject
             {
-                if (s.SensorType is not (SensorType.Temperature or SensorType.Fan or SensorType.Control
-                    or SensorType.Load or SensorType.Power or SensorType.Clock)) continue;
-                var id = s.Identifier.ToString();
-                double? value = s.Value;
-                if (value is { } v && !double.IsFinite(v)) value = null;
-                if (s.SensorType == SensorType.Temperature && value <= 0) value = null;
-                sensors.Add(new JsonObject
-                {
-                    ["id"] = id, ["hardware"] = hw.Name, ["hardware_type"] = hw.HardwareType.ToString(),
-                    ["name"] = s.Name, ["kind"] = s.SensorType.ToString(), ["value"] = value,
-                    ["updated_ms"] = now, ["can_control"] = s.Control is not null,
-                });
-                if (s.Control is { } c)
-                {
-                    controls[id] = c;
-                    outs[id] = new JsonObject
-                    {
-                        ["min"] = c.MinSoftwareValue, ["max"] = c.MaxSoftwareValue,
-                        ["software"] = c.ControlMode == ControlMode.Software,
-                    };
-                }
-            }
-        }
-        catch (Exception e) { errors.Add($"{hw.Name}: {e.Message}"); }
-        foreach (var sub in hw.SubHardware) Visit(sub);
+                ["id"] = x.Id, ["hardware"] = x.Hardware, ["hardware_type"] = x.HardwareType,
+                ["name"] = x.Name, ["kind"] = x.Kind, ["value"] = x.Value,
+                ["updated_ms"] = x.UpdatedMs, ["can_control"] = x.CanControl,
+            });
+        foreach (var (id, c) in r.Controls)
+            outs[id] = new JsonObject
+            {
+                ["min"] = c.MinSoftwareValue, ["max"] = c.MaxSoftwareValue,
+                ["software"] = c.ControlMode == ControlMode.Software,
+            };
     }
-    foreach (var hw in computer.Hardware) Visit(hw);
-    return new JsonObject { ["ok"] = true, ["admin"] = admin, ["sensors"] = sensors, ["controls"] = outs, ["errors"] = errors };
+    return new JsonObject
+    {
+        ["ok"] = true, ["admin"] = admin, ["sensors"] = sensors, ["controls"] = outs,
+        ["errors"] = errors, ["timings"] = timings,
+    };
 }
 
 void Reply(JsonObject o) { lock (stdout) { stdout.WriteLine(o.ToJsonString()); stdout.Flush(); } }
@@ -120,18 +142,18 @@ while ((line = Console.In.ReadLine()) is not null)
                 {
                     var id = (string)req["id"]!;
                     var pct = (double)req["percent"]!;
-                    if (!controls.TryGetValue(id, out var c)) throw new InvalidOperationException($"Unknown output {id}");
+                    if (Control(id) is not ({ } c, { } s)) throw new InvalidOperationException($"Unknown output {id}");
                     if (!double.IsFinite(pct)) throw new ArgumentException("percent must be finite");
                     pct = Math.Clamp(pct, c.MinSoftwareValue, c.MaxSoftwareValue);
                     touched.Add(id); // claim before writing so a failed write still gets released
-                    c.SetSoftware((float)pct);
+                    lock (s.Lock) c.SetSoftware((float)pct);
                     Reply(new JsonObject { ["ok"] = true });
                     break;
                 }
                 case "release":
                 {
                     var id = (string)req["id"]!;
-                    if (controls.TryGetValue(id, out var c)) c.SetDefault();
+                    if (Control(id) is ({ } c, { } s)) lock (s.Lock) c.SetDefault();
                     touched.Remove(id);
                     Reply(new JsonObject { ["ok"] = true });
                     break;
@@ -147,3 +169,66 @@ while ((line = Console.In.ReadLine()) is not null)
 done:
 ReleaseAll();
 computer.Close();
+
+record Row(string Id, string Hardware, string HardwareType, string Name, string Kind, double? Value, long UpdatedMs, bool CanControl);
+record Sample(Row[] Sensors, Dictionary<string, IControl> Controls, string? Error);
+
+/// Samples one top-level device (and its sub-devices) on a background thread.
+sealed class Sampler
+{
+    public readonly IHardware Hardware;
+    /// Held while the device is updated or one of its outputs is written.
+    public readonly object Lock = new();
+    public volatile Sample? Latest;
+    public long LastUpdateMs;
+
+    public Sampler(IHardware hardware, int intervalMs)
+    {
+        Hardware = hardware;
+        new Thread(() =>
+        {
+            while (true)
+            {
+                var sw = Stopwatch.StartNew();
+                try { Latest = Take(); }
+                catch (Exception e) { Latest = new Sample([], new(), $"{hardware.Name}: {e.Message}"); }
+                Interlocked.Exchange(ref LastUpdateMs, sw.ElapsedMilliseconds);
+                Thread.Sleep(Math.Max(100, intervalMs - (int)sw.ElapsedMilliseconds));
+            }
+        }) { IsBackground = true, Name = $"sample {hardware.Name}" }.Start();
+    }
+
+    Sample Take()
+    {
+        var rows = new List<Row>();
+        var controls = new Dictionary<string, IControl>();
+        string? error = null;
+        void Visit(IHardware hw)
+        {
+            try
+            {
+                lock (Lock)
+                {
+                    hw.Update();
+                    // Stamp after the update: this is when the values were measured.
+                    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    foreach (var s in hw.Sensors)
+                    {
+                        if (s.SensorType is not (SensorType.Temperature or SensorType.Fan or SensorType.Control
+                            or SensorType.Load or SensorType.Power or SensorType.Clock)) continue;
+                        double? value = s.Value;
+                        if (value is { } v && !double.IsFinite(v)) value = null;
+                        if (s.SensorType == SensorType.Temperature && value <= 0) value = null;
+                        var id = s.Identifier.ToString();
+                        rows.Add(new Row(id, hw.Name, hw.HardwareType.ToString(), s.Name, s.SensorType.ToString(), value, now, s.Control is not null));
+                        if (s.Control is { } c) controls[id] = c;
+                    }
+                }
+            }
+            catch (Exception e) { error ??= $"{hw.Name}: {e.Message}"; }
+            foreach (var sub in hw.SubHardware) Visit(sub);
+        }
+        Visit(Hardware);
+        return new Sample([.. rows], controls, error);
+    }
+}

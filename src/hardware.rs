@@ -25,6 +25,9 @@ pub struct Snapshot {
     pub controls: HashMap<String, ControlRange>,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// How long each device's last update took, in ms (diagnostics).
+    #[serde(default)]
+    pub timings: HashMap<String, f64>,
 }
 
 pub struct Host {
