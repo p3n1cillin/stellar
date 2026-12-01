@@ -142,6 +142,10 @@ impl Policy {
         Decision { percent: Some(pct), reason: reason.into(), emergency, temperature }
     }
 
+    pub fn has_history(&self) -> bool {
+        !self.last.is_empty()
+    }
+
     pub fn reset(&mut self) {
         self.last.clear();
         self.low_rpm_since.clear();

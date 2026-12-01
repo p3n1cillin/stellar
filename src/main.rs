@@ -231,9 +231,25 @@ Fans return to motherboard/graphics card control and lighting stops updating. Yo
 }
 
 fn cli_status() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
     let mut host = hardware::Host::new();
-    host.read()?;
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let discovery_deadline = Instant::now() + Duration::from_secs(30);
+    let mut sample_deadline = None;
+    loop {
+        let snapshot = host.read()?;
+        let now = Instant::now();
+        if snapshot.initializing {
+            anyhow::ensure!(now < discovery_deadline, "Timed out discovering hardware");
+        } else {
+            let deadline = *sample_deadline.get_or_insert(now + Duration::from_secs(5));
+            if !snapshot.pending_samples || now >= deadline {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(1200));
     let s = host.read()?;
     let sensors: Vec<_> = s.sensors.iter().map(|x| serde_json::json!({"id": x.id, "hardware": x.hardware, "name": x.name, "kind": x.kind, "value": x.value})).collect();
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({"admin": s.admin, "controls": s.controls.keys().collect::<Vec<_>>(), "errors": s.errors, "sensors": sensors}))?);

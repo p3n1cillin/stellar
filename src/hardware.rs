@@ -21,6 +21,10 @@ pub struct ControlRange {
 #[derive(Deserialize, Default, Clone, Debug)]
 pub struct Snapshot {
     pub admin: bool,
+    #[serde(default)]
+    pub initializing: bool,
+    #[serde(default)]
+    pub pending_samples: bool,
     pub sensors: Vec<Sensor>,
     pub controls: HashMap<String, ControlRange>,
     #[serde(default)]
