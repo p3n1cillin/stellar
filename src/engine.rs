@@ -81,6 +81,20 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+#[derive(Default)]
+struct TickTiming {
+    longest: Option<(&'static str, Duration)>,
+}
+
+impl TickTiming {
+    fn record(&mut self, phase: &'static str, started: Instant) {
+        let elapsed = started.elapsed();
+        if self.longest.is_none_or(|(_, longest)| elapsed > longest) {
+            self.longest = Some((phase, elapsed));
+        }
+    }
+}
+
 struct Engine {
     last_status_file: Option<Instant>,
     gpu_competing: Option<&'static str>,
@@ -145,8 +159,10 @@ impl Engine {
     fn run(&mut self, rx: Receiver<Cmd>) {
         let start = Instant::now();
         let mut last_hw: Option<Instant> = None;
+        let mut timing = TickTiming::default();
         loop {
             let mut quit = false;
+            let commands_started = Instant::now();
             while let Ok(cmd) = rx.try_recv() {
                 if matches!(cmd, Cmd::Quit) {
                     quit = true;
@@ -157,21 +173,37 @@ impl Engine {
             if quit {
                 break;
             }
-            if last_hw.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000)) {
-                if last_hw.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
-                    // The loop stalled, almost always because Windows slept: forget
-                    // smoothing history so stale anchors never hold a low speed.
+            timing.record("processing commands", commands_started);
+            let tick_started = Instant::now();
+            let gap = last_hw.map(|t| tick_started.duration_since(t));
+            if gap.is_none_or(|d| d >= Duration::from_secs(1)) {
+                let slowest = timing.longest.take();
+                if let Some(gap) = gap.filter(|d| *d > Duration::from_secs(10))
+                    && self.outputs.policy.has_history()
+                {
+                    // Forget smoothing history after a gap so stale anchors
+                    // never hold a low speed.
                     self.outputs.policy.reset();
-                    self.state.lock().unwrap().notice("Resumed — cooling policy restarted");
+                    let detail = slowest.map_or_else(String::new, |(phase, elapsed)| {
+                        format!(", longest measured phase: {phase} took {:.1}s", elapsed.as_secs_f64())
+                    });
+                    self.state.lock().unwrap().notice(format!(
+                        "Cooling policy restarted after a {:.1}s gap{detail}", gap.as_secs_f64()
+                    ));
                 }
                 last_hw = Some(Instant::now());
-                self.hardware_tick();
+                self.hardware_tick(&mut timing);
                 if self.last_auto_check.elapsed() >= Duration::from_secs(3) {
                     self.last_auto_check = Instant::now();
+                    let automation_started = Instant::now();
                     self.automation();
+                    timing.record("checking profile automation", automation_started);
                 }
+                let repaint_started = Instant::now();
                 (self.repaint)();
+                timing.record("requesting a dashboard repaint", repaint_started);
             }
+            let lighting_started = Instant::now();
             let minute = { let n = chrono::Local::now(); n.hour() * 60 + n.minute() };
             let quiet = self.settings.lighting.quiet_hours.is_some_and(|q| q.contains(minute));
             if self.settings.lighting.managed {
@@ -189,10 +221,13 @@ impl Engine {
                     s.devices = self.lighting.devices();
                 }
             }
+            timing.record("updating lighting and its dashboard state", lighting_started);
             let animated = self.settings.lighting.on
                 && (self.settings.lighting.effect.animated()
                     || self.settings.lighting.devices.values().any(|d| d.effect.as_ref().is_some_and(|e| e.animated())));
+            let sleep_started = Instant::now();
             std::thread::sleep(Duration::from_millis(if self.lighting.ok && animated { 33 } else { 100 }));
+            timing.record("waiting for the next iteration", sleep_started);
         }
         let mut errors = vec![];
         self.outputs.release_all(&mut self.host, &mut errors);
@@ -407,17 +442,23 @@ impl Engine {
         }
     }
 
-    fn hardware_tick(&mut self) {
+    fn hardware_tick(&mut self, timing: &mut TickTiming) {
         if self.last_competing_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             self.last_competing_check = Some(Instant::now());
+            let scan_started = Instant::now();
             let procs = running_processes();
+            timing.record("scanning running programs", scan_started);
             self.competing = competing_writer(&procs);
             self.gpu_competing = competing_gpu_writer(&procs);
+            let dependencies_started = Instant::now();
             let (pawnio, openrgb) = (crate::install::pawnio_installed(), crate::install::openrgb_installed());
+            timing.record("checking PawnIO and OpenRGB", dependencies_started);
+            let publish_started = Instant::now();
             let mut s = self.state.lock().unwrap();
             s.pawnio = pawnio;
             s.openrgb_installed = openrgb;
             s.gpu_competing = self.gpu_competing;
+            timing.record("publishing dependency status", publish_started);
         }
         // A GPU tool such as MSI Afterburner owns the graphics card's fans:
         // leave those on firmware/that tool, keep controlling everything else.
@@ -434,13 +475,15 @@ impl Engine {
             })
             .collect();
         let mut errors = vec![];
+        let read_started = Instant::now();
         let (snapshot, read_error) = match self.host.read() {
             Ok(s) => (s, None),
             Err(e) => (Snapshot::default(), Some(e.to_string())),
         };
-        // Timestamp after the read: the host stamps readings when it takes
-        // them, and a slow read (the first one takes ~2 s) must not make them
-        // look like they come from the future.
+        timing.record("reading hardware sensors", read_started);
+        // A sample can be taken while the request is in flight. Timestamp
+        // after the reply so those readings never appear to come from
+        // the future.
         let now = now_ms();
         let sensors: HashMap<String, Sensor> = snapshot.sensors.iter().map(|s| (s.id.clone(), s.clone())).collect();
         self.temps = snapshot
@@ -449,15 +492,24 @@ impl Engine {
             .filter(|s| s.kind == "Temperature")
             .filter_map(|s| Some((s.id.clone(), s.value?)))
             .collect();
-        if read_error.is_none() && self.first_read.is_none() {
+        if snapshot.initializing {
+            self.first_read = None;
+            self.outputs.policy.reset();
+        } else if read_error.is_none() && self.first_read.is_none() {
             self.first_read = Some(Instant::now());
         }
         // Right after start-up LibreHardwareMonitor's first readings can be
         // empty. Rather than treat that as a failed sensor (100% blast), leave
         // fans on firmware control for up to 15 s until every watched sensor
         // reports. After that, missing sensors trigger the failsafe as usual.
-        let warming = self.first_read.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-            && self.settings.fans.iter().filter(|r| r.mode != FanMode::Firmware).flat_map(|r| r.watched(&self.settings.curves)).any(|id| !self.temps.contains_key(&id));
+        let warming = snapshot.initializing
+            || (read_error.is_none()
+                && self.first_read.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+                && rules.iter().filter(|r| r.mode != FanMode::Firmware).any(|r| {
+                    (snapshot.pending_samples && !snapshot.controls.contains_key(&r.control_id))
+                        || r.watched(&self.settings.curves).into_iter().any(|id| !self.temps.contains_key(&id))
+                }));
+        let control_started = Instant::now();
         let applied = if warming {
             Ok(HashMap::new())
         } else if read_error.is_some() {
@@ -467,6 +519,7 @@ impl Engine {
         } else {
             self.outputs.apply(&rules, &self.settings.curves, &sensors, &mut self.host, snapshot.admin, self.competing, now, &mut errors)
         };
+        timing.record("applying fan control", control_started);
         let (decisions, status, ok) = match applied {
             Ok(d) => {
                 let active = self.settings.fans.iter().filter(|r| r.mode != FanMode::Firmware).count();
@@ -486,11 +539,14 @@ impl Engine {
                 (HashMap::new(), e.to_string(), false)
             }
         };
+        let tuning_started = Instant::now();
         self.tuning_tick(&sensors, &decisions, &snapshot.sensors);
+        timing.record("updating fan tuning", tuning_started);
         let emergency = decisions.values().any(|d| d.emergency);
         let cpu = cpu_temperature(&snapshot.sensors).and_then(|s| s.value);
         let gpu = gpu_temperature(&snapshot.sensors, None).and_then(|s| s.value);
 
+        let publish_started = Instant::now();
         let mut s = self.state.lock().unwrap();
         if emergency && !self.was_emergency {
             let why: Vec<String> = decisions
@@ -509,8 +565,10 @@ impl Engine {
         while s.history.len() > HISTORY {
             s.history.pop_front();
         }
+        timing.record("publishing cooling status", publish_started);
         // Live status file for diagnostics (readable without elevation).
         if self.last_status_file.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            let status_started = Instant::now();
             self.last_status_file = Some(Instant::now());
             let fans: Vec<serde_json::Value> = snapshot
                 .sensors
@@ -541,6 +599,7 @@ impl Engine {
             if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
                 let _ = crate::config::atomic_write(&self.store.dir.join("status.json"), &bytes);
             }
+            timing.record("writing status.json", status_started);
         }
         s.snapshot = snapshot;
         s.decisions = decisions;

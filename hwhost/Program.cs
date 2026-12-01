@@ -7,7 +7,8 @@
 //   {"cmd":"release_all"} / {"cmd":"quit"}
 //
 // Every top-level device (CPU, motherboard, each GPU, each drive...) is sampled
-// on its own thread, and "read" returns the latest samples immediately. A slow
+// on its own thread, and "read" returns the latest samples immediately, even
+// while the host is discovering devices. A slow
 // device (a drive answering SMART queries, a busy SMBus) therefore only delays
 // its own readings: it can never hold up the CPU temperature or the reply.
 // Each reading carries the time it was actually taken, so a device that
@@ -33,9 +34,10 @@ var gate = new object();
 var samplers = new List<Sampler>();
 var touched = new HashSet<string>();
 var lastRequest = DateTime.UtcNow;
-var started = Stopwatch.StartNew();
 var admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 var stdout = Console.Out;
+var opening = Task.Run(computer.Open);
+var closed = 0;
 
 // The output with this id and the device lock that guards it, from the latest samples.
 (IControl, Sampler)? Control(string id)
@@ -59,8 +61,19 @@ void ReleaseAll()
     }
 }
 
-AppDomain.CurrentDomain.ProcessExit += (_, _) => { ReleaseAll(); try { computer.Close(); } catch { } };
-computer.Open();
+void Close()
+{
+    ReleaseAll();
+    // No outputs can have been claimed while Open is running. Let the process
+    // exit without racing discovery or waiting for a driver blocked in Open.
+    if (opening.IsCompleted && Interlocked.Exchange(ref closed, 1) == 0)
+    {
+        try { computer.Close(); }
+        catch (Exception e) { Console.Error.WriteLine($"close hardware: {e.Message}"); }
+    }
+}
+
+AppDomain.CurrentDomain.ProcessExit += (_, _) => Close();
 
 void EnsureSamplers()
 {
@@ -69,8 +82,6 @@ void EnsureSamplers()
             if (!samplers.Any(s => s.Hardware == hw))
                 samplers.Add(new Sampler(hw, SampleMs));
 }
-EnsureSamplers();
-
 var watchdog = new Thread(() =>
 {
     while (true)
@@ -85,20 +96,25 @@ watchdog.Start();
 
 JsonObject Read()
 {
-    EnsureSamplers();
+    if (opening.IsFaulted) throw new InvalidOperationException($"Discovering hardware: {opening.Exception!.GetBaseException().Message}");
+    var initializing = !opening.IsCompletedSuccessfully;
+    if (!initializing) EnsureSamplers();
     Sampler[] all;
     lock (samplers) all = samplers.ToArray();
-    // Right after start-up give every device a moment to deliver its first sample.
-    while (started.ElapsedMilliseconds < 5000 && all.Any(s => s.Latest is null)) Thread.Sleep(50);
 
     var sensors = new JsonArray();
     var outs = new JsonObject();
     var errors = new JsonArray();
     var timings = new JsonObject();
+    var pendingSamples = false;
     foreach (var s in all)
     {
         timings[s.Hardware.Name] = Interlocked.Read(ref s.LastUpdateMs);
-        if (s.Latest is not { } r) continue;
+        if (s.Latest is not { } r)
+        {
+            pendingSamples = true;
+            continue;
+        }
         if (r.Error is { } err) errors.Add(err);
         foreach (var x in r.Sensors)
             sensors.Add(new JsonObject
@@ -116,7 +132,8 @@ JsonObject Read()
     }
     return new JsonObject
     {
-        ["ok"] = true, ["admin"] = admin, ["sensors"] = sensors, ["controls"] = outs,
+        ["ok"] = true, ["admin"] = admin, ["initializing"] = initializing, ["pending_samples"] = pendingSamples,
+        ["sensors"] = sensors, ["controls"] = outs,
         ["errors"] = errors, ["timings"] = timings,
     };
 }
@@ -167,8 +184,7 @@ while ((line = Console.In.ReadLine()) is not null)
     catch (Exception e) { Reply(new JsonObject { ["ok"] = false, ["error"] = e.Message }); }
 }
 done:
-ReleaseAll();
-computer.Close();
+Close();
 
 record Row(string Id, string Hardware, string HardwareType, string Name, string Kind, double? Value, long UpdatedMs, bool CanControl);
 record Sample(Row[] Sensors, Dictionary<string, IControl> Controls, string? Error);
