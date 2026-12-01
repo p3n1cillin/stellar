@@ -536,7 +536,7 @@ impl Engine {
                 .collect();
             let doc = serde_json::json!({
                 "time": chrono::Local::now().to_rfc3339(), "status": status, "cpu": cpu, "gpu": gpu,
-                "fans": fans, "temperatures": temps, "lighting": self.lighting.status,
+                "fans": fans, "temperatures": temps, "lighting": self.lighting.status, "update_ms": snapshot.timings,
             });
             if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
                 let _ = crate::config::atomic_write(&self.store.dir.join("status.json"), &bytes);

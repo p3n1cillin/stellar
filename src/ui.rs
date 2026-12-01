@@ -117,6 +117,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         *repaint.lock().unwrap() = Some(ctx.clone());
         style(&ctx);
+        symbol_font(&ctx);
         let window = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             cc.window_handle().ok().and_then(|h| match h.as_raw() {
@@ -270,6 +271,22 @@ impl App {
             t.sync(on, &profiles, active.as_deref(), tone, &tip);
         }
     }
+}
+
+/// The bundled fonts have no symbols such as ⚠; fall back to Windows' own
+/// symbol font so they don't render as empty boxes.
+fn symbol_font(ctx: &egui::Context) {
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let Ok(bytes) = std::fs::read(dir.join("Fonts").join("seguisym.ttf")) else { return };
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    ctx.add_font(FontInsert::new(
+        "Segoe UI Symbol",
+        egui::FontData::from_owned(bytes),
+        [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
+            .into_iter()
+            .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+            .collect(),
+    ));
 }
 
 fn style(ctx: &egui::Context) {
