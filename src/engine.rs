@@ -4,7 +4,7 @@
 use crate::config::{FanMode, Profile, Settings, Store};
 use crate::cooling::{Decision, Outputs, Sensor, cpu_temperature, gpu_temperature};
 use crate::tuning::{AutoTune, Progress};
-use crate::hardware::{Host, Snapshot, competing_gpu_writer, competing_writer, running_processes};
+use crate::hardware::{Host, Snapshot, competing_gpu_writer, competing_writer, system_scan};
 use crate::lighting::{DeviceInfo, Lighting};
 use chrono::Timelike;
 use std::collections::{HashMap, VecDeque};
@@ -443,16 +443,14 @@ impl Engine {
     }
 
     fn hardware_tick(&mut self, timing: &mut TickTiming) {
-        if self.last_competing_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        if self.last_competing_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.last_competing_check = Some(Instant::now());
             let scan_started = Instant::now();
-            let procs = running_processes();
-            timing.record("scanning running programs", scan_started);
-            self.competing = competing_writer(&procs);
-            self.gpu_competing = competing_gpu_writer(&procs);
-            let dependencies_started = Instant::now();
-            let (pawnio, openrgb) = (crate::install::pawnio_installed(), crate::install::openrgb_installed());
-            timing.record("checking PawnIO and OpenRGB", dependencies_started);
+            let scan = system_scan();
+            timing.record("reading the system scan", scan_started);
+            self.competing = competing_writer(&scan.programs);
+            self.gpu_competing = competing_gpu_writer(&scan.programs);
+            let (pawnio, openrgb) = (scan.pawnio, scan.openrgb);
             let publish_started = Instant::now();
             let mut s = self.state.lock().unwrap();
             s.pawnio = pawnio;
@@ -612,12 +610,12 @@ impl Engine {
         if self.settings.automation.is_empty() {
             return;
         }
-        let running = running_processes();
+        let scan = system_scan();
         let matched = self
             .settings
             .automation
             .iter()
-            .find(|a| running.contains(a.process.trim().to_lowercase().trim_end_matches(".exe")))
+            .find(|a| scan.programs.contains(a.process.trim().to_lowercase().trim_end_matches(".exe")))
             .map(|a| a.profile.clone());
         let current = self.state.lock().unwrap().auto_profile.clone();
         if matched == current {

@@ -307,7 +307,7 @@ impl Lighting {
         if self.server.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none()) {
             return;
         }
-        if crate::hardware::running_processes().iter().any(|p| p.starts_with("openrgb")) {
+        if crate::hardware::system_scan().programs.iter().any(|p| p.starts_with("openrgb")) {
             return;
         }
         let pf = |v: &str| std::env::var_os(v).map(|p| Path::new(&p).join("OpenRGB").join("OpenRGB.exe"));
