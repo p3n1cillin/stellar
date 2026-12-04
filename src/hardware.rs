@@ -7,10 +7,12 @@ use crate::cooling::{OutputBus, Sensor};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Deserialize, Clone, Copy, Debug)]
 pub struct ControlRange {
@@ -152,15 +154,52 @@ impl OutputBus for Host {
     }
 }
 
-/// Lower-case names of running programs, without `.exe`.
-pub fn running_processes() -> std::collections::HashSet<String> {
-    let Ok(mut sys) = sysinfo::System::new() else { return Default::default() };
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes().values().map(|p| p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string()).collect()
+/// What the background system scan last saw.
+#[derive(Default)]
+pub struct SystemScan {
+    /// Lower-case names of running programs, without `.exe`.
+    pub programs: HashSet<String>,
+    pub pawnio: bool,
+    pub openrgb: bool,
+}
+
+/// The latest system scan. Listing processes and querying services can take
+/// seconds on a busy PC, so a background thread does it and the control loop
+/// only ever reads the cached result. The first call waits for the first scan,
+/// so nothing is decided before it is known which programs are running.
+pub fn system_scan() -> Arc<SystemScan> {
+    static LATEST: OnceLock<Arc<Mutex<Arc<SystemScan>>>> = OnceLock::new();
+    let latest = LATEST.get_or_init(|| {
+        let mut sys = sysinfo::System::new().ok();
+        let first = scan(&mut sys);
+        let shared = Arc::new(Mutex::new(Arc::new(first)));
+        let writer = shared.clone();
+        let _ = std::thread::Builder::new().name("stellar-scan".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let next = Arc::new(scan(&mut sys));
+                *writer.lock().unwrap() = next;
+            }
+        });
+        shared
+    });
+    latest.lock().unwrap().clone()
+}
+
+fn scan(sys: &mut Option<sysinfo::System>) -> SystemScan {
+    let programs = sys
+        .as_mut()
+        .map(|sys| {
+            // Names only: refreshing CPU, memory or paths opens every process.
+            sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+            sys.processes().values().map(|p| p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string()).collect()
+        })
+        .unwrap_or_default();
+    SystemScan { programs, pawnio: crate::install::pawnio_installed(), openrgb: crate::install::openrgb_installed() }
 }
 
 /// Another program that writes fan duty cycles, if one is running.
-pub fn competing_writer(procs: &std::collections::HashSet<String>) -> Option<&'static str> {
+pub fn competing_writer(procs: &HashSet<String>) -> Option<&'static str> {
     let running = |n: &str| procs.contains(&n.to_lowercase());
     // Programs that write motherboard fan duty cycles.
     [("FanControl", "Fan Control"), ("CoolingLighting", "Cooling & Lighting"), ("ArgusMonitor", "Argus Monitor"), ("speedfan", "SpeedFan")]
@@ -170,6 +209,21 @@ pub fn competing_writer(procs: &std::collections::HashSet<String>) -> Option<&'s
 }
 
 /// Programs that write graphics card fan speeds.
-pub fn competing_gpu_writer(procs: &std::collections::HashSet<String>) -> Option<&'static str> {
+pub fn competing_gpu_writer(procs: &HashSet<String>) -> Option<&'static str> {
     procs.contains("msiafterburner").then_some("MSI Afterburner")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_scan_is_cached() {
+        let first = system_scan();
+        assert!(!first.programs.is_empty(), "the scan lists running programs");
+        assert!(first.programs.iter().all(|p| *p == p.to_lowercase() && !p.ends_with(".exe")));
+        let t = std::time::Instant::now();
+        let _ = system_scan();
+        assert!(t.elapsed() < Duration::from_millis(50), "later calls read the cache");
+    }
 }
