@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const HISTORY: usize = 600; // 10 minutes at 1 Hz
+/// A device update or scheduling delay this long (ms) is worth a notice.
+const SLOW_MS: f64 = 2000.0;
 
 pub enum Cmd {
     Save(Settings),
@@ -96,6 +98,8 @@ impl TickTiming {
 }
 
 struct Engine {
+    /// Last time a slow-hardware notice was shown, per device.
+    slow_noticed: HashMap<String, Instant>,
     last_status_file: Option<Instant>,
     gpu_competing: Option<&'static str>,
     /// When the hardware host first answered; sensors need a moment to populate.
@@ -119,6 +123,7 @@ pub fn spawn(state: State, rx: Receiver<Cmd>, repaint: Box<dyn Fn() + Send>) -> 
     std::thread::Builder::new()
         .name("stellar-engine".into())
         .spawn(move || {
+            crate::platform::raise_thread_priority();
             let mut store = Store::default_location();
             let settings = store.load();
             {
@@ -145,6 +150,7 @@ pub fn spawn(state: State, rx: Receiver<Cmd>, repaint: Box<dyn Fn() + Send>) -> 
                 first_read: None,
                 gpu_competing: None,
                 last_status_file: None,
+                slow_noticed: HashMap::new(),
                 tuning: None,
                 temps: HashMap::new(),
                 was_emergency: false,
@@ -555,6 +561,21 @@ impl Engine {
             s.notice(format!("⚠ {}", why.join("; ")));
         }
         self.was_emergency = emergency;
+        // Explain the cause when readings arrive late, at most once a minute per device.
+        for (device, &(update, late)) in &snapshot.worst {
+            let what = if late >= SLOW_MS {
+                format!("Hardware readings delayed {:.1} s: the PC was too busy to run Stellar's hardware helper", late / 1000.0)
+            } else if update >= SLOW_MS {
+                format!("{device} took {:.1} s to answer; its readings were late", update / 1000.0)
+            } else {
+                continue;
+            };
+            let key = if late >= SLOW_MS { "(delayed)".to_string() } else { device.clone() };
+            if self.slow_noticed.get(&key).is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                self.slow_noticed.insert(key, Instant::now());
+                s.notice(format!("⚠ {what}"));
+            }
+        }
         for e in errors.iter().chain(snapshot.errors.iter()) {
             s.notice(format!("⚠ {e}"));
         }
@@ -592,7 +613,7 @@ impl Engine {
                 .collect();
             let doc = serde_json::json!({
                 "time": chrono::Local::now().to_rfc3339(), "status": status, "cpu": cpu, "gpu": gpu,
-                "fans": fans, "temperatures": temps, "lighting": self.lighting.status, "update_ms": snapshot.timings,
+                "fans": fans, "temperatures": temps, "lighting": self.lighting.status, "update_ms": snapshot.timings, "worst_ms": snapshot.worst,
             });
             if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
                 let _ = crate::config::atomic_write(&self.store.dir.join("status.json"), &bytes);

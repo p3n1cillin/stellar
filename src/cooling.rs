@@ -37,6 +37,15 @@ pub struct Decision {
     pub temperature: Option<f64>,
 }
 
+/// Why a sensor's reading can't be used, for the failsafe message.
+fn unusable(id: &str, s: Option<&Sensor>, now: i64) -> String {
+    match s {
+        None => format!("{id} missing"),
+        Some(s) if now - s.updated_ms > STALE_MS => format!("{} {:.1} s old", s.name, (now - s.updated_ms) as f64 / 1000.0),
+        Some(s) => format!("{} reading invalid", s.name),
+    }
+}
+
 fn fresh(s: &Sensor, kind: &str, lo: f64, hi: f64, now: i64) -> Option<f64> {
     let v = s.value?;
     (s.kind == kind && v.is_finite() && v >= lo && v <= hi && now - s.updated_ms <= STALE_MS && s.updated_ms <= now + 1000)
@@ -64,7 +73,10 @@ impl Policy {
                 Some(v) => {
                     temps.insert(id, v);
                 }
-                None => return Ok(self.remember(rule, 100.0, f64::NAN, now, "Temperature unavailable — full cooling", true, None)),
+                None => {
+                    let why = format!("Temperature unavailable ({}) — full cooling", unusable(&id, sensors.get(&id), now));
+                    return Ok(self.remember(rule, 100.0, f64::NAN, now, &why, true, None));
+                }
             }
         }
         let hottest = temps.values().copied().fold(f64::MIN, f64::max);
@@ -86,7 +98,8 @@ impl Policy {
         {
             match sensors.get(rpm_id).and_then(|s| fresh(s, "Fan", 0.0, 30000.0, now)) {
                 None => {
-                    return Ok(self.remember(rule, 100.0, f64::NAN, now, "RPM feedback unavailable — full cooling", true, Some(hottest)));
+                    let why = format!("RPM feedback unavailable ({}) — full cooling", unusable(rpm_id, sensors.get(rpm_id), now));
+                    return Ok(self.remember(rule, 100.0, f64::NAN, now, &why, true, Some(hottest)));
                 }
                 Some(rpm) if rpm < 100.0 => {
                     let since = *self.low_rpm_since.entry(rule.control_id.clone()).or_insert(now);
@@ -449,6 +462,16 @@ mod tests {
         let m = FanRule { mode: FanMode::Manual, sensors: vec![extra.into()], ..rule() };
         assert!(decide(&mut p, &m, &temp(40.0, 0), 0).emergency, "extra failsafe sensor missing");
         assert!(p.decide(&rule(), &[], &temp(40.0, 0), 0).is_err(), "rule pointing at a missing curve is invalid");
+    }
+
+    #[test]
+    fn failsafe_names_the_sensor() {
+        let mut p = Policy::default();
+        let d = decide(&mut p, &rule(), &temp(40.0, 0), 6_200);
+        assert_eq!(d.reason, format!("Temperature unavailable ({T} 6.2 s old) — full cooling"));
+        assert_eq!(decide(&mut p, &rule(), &HashMap::new(), 0).reason, format!("Temperature unavailable ({T} missing) — full cooling"));
+        let r = FanRule { rpm_sensor_id: Some(R.into()), ..rule() };
+        assert!(decide(&mut p, &r, &temp(40.0, 0), 0).reason.starts_with(&format!("RPM feedback unavailable ({R} missing)")));
     }
 
     #[test]

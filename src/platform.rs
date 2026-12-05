@@ -169,3 +169,12 @@ impl Window {
         unsafe { ShowWindow(self.h(), SW_HIDE) };
     }
 }
+
+/// Run the calling thread ahead of normal-priority work, so a game keeping
+/// every core busy can't delay fan control.
+pub fn raise_thread_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
