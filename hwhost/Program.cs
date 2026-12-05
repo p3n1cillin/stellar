@@ -36,6 +36,10 @@ var touched = new HashSet<string>();
 var lastRequest = DateTime.UtcNow;
 var admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 var stdout = Console.Out;
+// Fan safety depends on fresh readings: a game keeping every core busy must
+// not delay them. The host needs ~0.1 s of CPU per second, so this is cheap.
+try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; }
+catch (Exception e) { Console.Error.WriteLine($"priority: {e.Message}"); }
 var opening = Task.Run(computer.Open);
 var closed = 0;
 
@@ -106,10 +110,14 @@ JsonObject Read()
     var outs = new JsonObject();
     var errors = new JsonArray();
     var timings = new JsonObject();
+    var worst = new JsonObject();
     var pendingSamples = false;
     foreach (var s in all)
     {
         timings[s.Hardware.Name] = Interlocked.Read(ref s.LastUpdateMs);
+        // Slowest update and longest scheduling delay since the previous read:
+        // a slow device shows in the first, a starved process in the second.
+        worst[s.Hardware.Name] = new JsonArray(Interlocked.Exchange(ref s.MaxUpdateMs, 0), Interlocked.Exchange(ref s.MaxLateMs, 0));
         if (s.Latest is not { } r)
         {
             pendingSamples = true;
@@ -134,7 +142,7 @@ JsonObject Read()
     {
         ["ok"] = true, ["admin"] = admin, ["initializing"] = initializing, ["pending_samples"] = pendingSamples,
         ["sensors"] = sensors, ["controls"] = outs,
-        ["errors"] = errors, ["timings"] = timings,
+        ["errors"] = errors, ["timings"] = timings, ["worst"] = worst,
     };
 }
 
@@ -196,7 +204,7 @@ sealed class Sampler
     /// Held while the device is updated or one of its outputs is written.
     public readonly object Lock = new();
     public volatile Sample? Latest;
-    public long LastUpdateMs;
+    public long LastUpdateMs, MaxUpdateMs, MaxLateMs;
 
     public Sampler(IHardware hardware, int intervalMs)
     {
@@ -208,10 +216,21 @@ sealed class Sampler
                 var sw = Stopwatch.StartNew();
                 try { Latest = Take(); }
                 catch (Exception e) { Latest = new Sample([], new(), $"{hardware.Name}: {e.Message}"); }
-                Interlocked.Exchange(ref LastUpdateMs, sw.ElapsedMilliseconds);
-                Thread.Sleep(Math.Max(100, intervalMs - (int)sw.ElapsedMilliseconds));
+                var took = sw.ElapsedMilliseconds;
+                Interlocked.Exchange(ref LastUpdateMs, took);
+                Raise(ref MaxUpdateMs, took);
+                var wait = Math.Max(100, intervalMs - (int)took);
+                sw.Restart();
+                Thread.Sleep(wait);
+                Raise(ref MaxLateMs, Math.Max(0, sw.ElapsedMilliseconds - wait));
             }
         }) { IsBackground = true, Name = $"sample {hardware.Name}" }.Start();
+    }
+
+    static void Raise(ref long max, long value)
+    {
+        long seen;
+        while (value > (seen = Interlocked.Read(ref max)) && Interlocked.CompareExchange(ref max, value, seen) != seen) { }
     }
 
     Sample Take()

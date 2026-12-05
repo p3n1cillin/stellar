@@ -34,6 +34,10 @@ pub struct Snapshot {
     /// How long each device's last update took, in ms (diagnostics).
     #[serde(default)]
     pub timings: HashMap<String, f64>,
+    /// Per device since the previous read: slowest update and longest
+    /// scheduling delay, in ms. A delay means the host itself was starved.
+    #[serde(default)]
+    pub worst: HashMap<String, (f64, f64)>,
 }
 
 pub struct Host {
